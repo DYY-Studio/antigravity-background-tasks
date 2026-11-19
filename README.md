@@ -10,9 +10,9 @@ An Antigravity UI plugin that renders a dedicated **Background Tasks** panel in 
 - **Live Elapsed Timers**: 1-second ticking timers for running tasks and exact execution durations for completed tasks.
 - **On-Demand Live Log Viewer**: Expand any task to stream its `.system_generated/tasks/task-<idx>.log` output with line search, auto-scroll to bottom, and one-click copy.
 - **Configurable Schedule Monitor Hooks (`hooks.json`)**:
-  - **`PostInvocation` (`Off` | `Cmd` | `Subagent` | `Both`)**: Injects a zero-bloat `ephemeralMessage` reminding the agent to combine status checks and `schedule` timer setup in the same turn whenever non-daemon background commands and/or child subagents are running without an active `schedule` timer.
-  - **`Anti-Poll` (`PreToolUse` + post-`schedule` `PostInvocation`)**: Injects a post-`schedule` stop reminder and blocks (`deny`) duplicate `schedule` timer calls or redundant `manage_subagents`/`manage_task` status polling while a `schedule` timer is already active, back-to-back status polling loops, and pure shell `sleep` timer commands.
-  - **`Stop Guard`**: Optionally blocks the agent from ending its turn (`NO_TOOL_CALL`) while monitored background commands or subagents are still running without an active `schedule` timer.
+  - **`PostInvocation` (`Off` | `Cmd` | `Subagent` | `Both`)**: Injects a zero-bloat `ephemeralMessage` reminding the agent to combine status checks and `schedule` timer setup in the same turn whenever non-daemon background commands, `run_workflow` workflows, child subagents, or active Swarm workers are running without an active non-daemon `schedule` timer (exempting Swarm `monitor`/`narrator` infra nodes and `swarm_wait` parked turns).
+  - **`Anti-Poll` (`PreToolUse` + post-`schedule` `PostInvocation`)**: Injects a post-`schedule` stop reminder and blocks (`deny`) duplicate non-daemon `schedule` timer calls or redundant `manage_subagents`/`manage_task` status polling while a non-daemon `schedule` timer is active (ignoring standing `IsDaemon` crons), back-to-back status polling loops, and pure shell `sleep` timer commands.
+  - **`Stop Guard`**: Optionally blocks the agent from ending its turn (`NO_TOOL_CALL`) while monitored background commands, `run_workflow` workflows, subagents, or Swarm business workers are running without an active non-daemon `schedule` timer; when all business work is idle, also detects dangling Swarm `monitor` crons (reminding to post `[done]`, verify cron shutdown, or escalate if the cron remains running past the grace window).
 
 ## Installation
 

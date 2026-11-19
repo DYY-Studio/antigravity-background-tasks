@@ -25,6 +25,13 @@ const CONFIG_PATH = resolve(DATA_DIR, 'config.json');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SUBAGENT_CID_RE = /"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"/;
+const SWARM_CID_RE = /"conversation_id"\s*:\s*"([0-9a-fA-F-]{36})"/g;
+const SWARM_INFRA_NAME_RE = /^(?:monitor|narrator)(?:-\d+)?$/i;
+const SWARM_MONITOR_NAME_RE = /^monitor(?:-\d+)?$/i;
+const SWARM_WORKER_ROLE_RE = /^Swarm Worker \(([^)]+)\)$/i;
+const SWARM_DONE_POST_RE = /^\[done\](?:\s|$)/i;
+const MONITOR_CRON_GRACE_MS = 195 * 1000;
+const MONITOR_CRON_ESCALATION_TAG = '[Swarm Monitor Cron未停告警]';
 const EXIT_CODE_RE = /Command exited with code (-?\d+)\./;
 const VALID_POST_SCOPES = new Set(['off', 'command', 'subagent', 'both']);
 const DEFAULT_TAIL_BYTES = 128 * 1024;
@@ -303,6 +310,9 @@ function classifyTaskKind(toolName, isDaemon, description, args) {
     const isCron = Boolean(args?.CronExpression) || /^Cron:/i.test(desc);
     return { kind: 'schedule', subkind: isCron ? 'cron' : 'timer' };
   }
+  if (toolName === 'run_workflow') {
+    return { kind: 'command', subkind: 'workflow' };
+  }
   if (isDaemon || Boolean(args?.IsDaemon)) {
     return { kind: 'daemon', subkind: 'daemon' };
   }
@@ -386,8 +396,14 @@ function extractStepTask(row, convId, liveTaskSet, subagentMeta = null) {
   );
   const snippet = lastNonEmptyLines(logTail.content || dbSnippet || cleanedPayload, 2);
   const totalBytes = logTail.totalBytes || Buffer.byteLength(dbSnippet || payloadOutput, 'utf8');
-  const summary = toolSummary || args?.toolSummary || (kindInfo.kind === 'schedule' ? 'Scheduled task' : `Task #${idx}`);
-  const commandOrPrompt = args?.CommandLine || description || args?.Prompt || '';
+  const summary = toolSummary || args?.toolSummary || args?.Description || (
+    kindInfo.kind === 'schedule'
+      ? 'Scheduled task'
+      : kindInfo.subkind === 'workflow'
+      ? `Workflow #${idx}`
+      : `Task #${idx}`
+  );
+  const commandOrPrompt = args?.CommandLine || args?.Description || args?.ScriptPath || description || args?.Prompt || '';
 
   return {
     taskId,
@@ -448,7 +464,13 @@ function snapshotToTask(convId, snap, convInfo = null, subagentMeta = null) {
     conversationTitle: convInfo?.title || '',
     workspaceName: convInfo?.workspaceName || '',
     stepIndex,
-    summary: snap?.toolSummary || (kindInfo.kind === 'schedule' ? 'Scheduled task' : `Task #${stepIndex}`),
+    summary: snap?.toolSummary || (
+      kindInfo.kind === 'schedule'
+        ? 'Scheduled task'
+        : kindInfo.subkind === 'workflow'
+        ? `Workflow #${stepIndex}`
+        : `Task #${stepIndex}`
+    ),
     description,
     toolName: toolName || (kindInfo.kind === 'schedule' ? 'schedule' : 'run_command'),
     kind: kindInfo.kind,
@@ -689,50 +711,300 @@ export function writeHookConfig(patch = {}) {
   return next;
 }
 
-function extractParentSubagentInvocations(convId) {
+function parseSummaryMeta(row) {
+  const raw = row?.raw_summary ? new WireMsg(row.raw_summary) : null;
+  const f17 = raw ? raw.msg(17) : null;
+  const f17Role = f17 ? f17.msg(8) : null;
+  const subagentTypeName = f17Role ? f17Role.str(1) : '';
+  const subagentRole = f17Role ? f17Role.str(2) : '';
+  const roleNameMatch = SWARM_WORKER_ROLE_RE.exec(subagentRole);
+  const rosterName = String(
+    row?.agent_name || f17?.msg(4)?.str(1) || roleNameMatch?.[1] || ''
+  ).trim();
+  const isSwarmWorker = subagentTypeName === 'worker' || Boolean(roleNameMatch);
+  const isSwarmInfra = isSwarmWorker && SWARM_INFRA_NAME_RE.test(rosterName);
+  const isSwarmMonitor = isSwarmWorker && SWARM_MONITOR_NAME_RE.test(rosterName);
+  return {
+    subagentTypeName,
+    subagentRole,
+    rosterName,
+    isSwarmWorker,
+    isSwarmInfra,
+    isSwarmMonitor,
+  };
+}
+
+function getConversationSummaryMeta(convId) {
+  if (!UUID_RE.test(convId || '') || !existsSync(SUMMARIES_DB_PATH)) return null;
+  let db;
+  try {
+    db = new DatabaseSync(SUMMARIES_DB_PATH, { readOnly: true });
+    const row = db.prepare(
+      'SELECT agent_name, raw_summary FROM conversation_summaries WHERE conversation_id = ?'
+    ).get(convId);
+    return row ? parseSummaryMeta(row) : null;
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
+function extractSwarmAddEntries(outText, args) {
+  const entries = [];
+  const seen = new Set();
+  const fallbackName = String(args?.name || '').trim();
+
+  const collectFromObj = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) collectFromObj(item);
+      return;
+    }
+    const cid = String(node.conversation_id || '').trim().toLowerCase();
+    if (UUID_RE.test(cid) && !seen.has(cid)) {
+      seen.add(cid);
+      entries.push({
+        conversationId: cid,
+        name: String(node.name || fallbackName).trim(),
+      });
+    }
+    for (const val of Object.values(node)) {
+      if (val && typeof val === 'object') collectFromObj(val);
+    }
+  };
+
+  if (outText) {
+    const objStart = outText.indexOf('{');
+    const arrStart = outText.indexOf('[');
+    const jsonStart = objStart === -1
+      ? arrStart
+      : arrStart === -1
+      ? objStart
+      : Math.min(objStart, arrStart);
+    if (jsonStart !== -1) {
+      try {
+        collectFromObj(JSON.parse(outText.slice(jsonStart)));
+      } catch {
+        // Fall through to regex fallback.
+      }
+    }
+    if (entries.length === 0) {
+      SWARM_CID_RE.lastIndex = 0;
+      let match;
+      while ((match = SWARM_CID_RE.exec(outText)) !== null) {
+        const cid = match[1].toLowerCase();
+        if (seen.has(cid)) continue;
+        seen.add(cid);
+        entries.push({ conversationId: cid, name: fallbackName });
+      }
+    }
+  }
+  return entries;
+}
+
+function isSwarmMemberKilledAfter(name, invokeStep, killedStepByName) {
+  const norm = String(name || '').trim().toLowerCase();
+  if (!norm || !killedStepByName || killedStepByName.size === 0) return false;
+  const invStep = Number.isFinite(Number(invokeStep)) ? Number(invokeStep) : -1;
+  const exactKillStep = killedStepByName.get(norm);
+  if (exactKillStep !== undefined && exactKillStep > invStep) return true;
+  const base = norm.replace(/-\d+$/, '');
+  if (base !== norm) {
+    const groupKillStep = killedStepByName.get(base);
+    if (groupKillStep !== undefined && groupKillStep > invStep) return true;
+  }
+  return false;
+}
+
+function inspectParentConversationState(convId) {
+  const state = {
+    invokedMap: new Map(),
+    killedSwarmStepByName: new Map(),
+    swarmDoneInfo: {
+      hasDone: false,
+      doneStepIdx: null,
+      doneAtMs: null,
+      doneElapsedMs: 0,
+    },
+    isParkedOnSwarmWait: false,
+    hasMonitorEscalationInTurn: false,
+  };
   const dbPath = resolveConversationDbPath(convId);
-  const map = new Map();
-  if (!dbPath || !existsSync(dbPath)) return map;
+  if (!dbPath || !existsSync(dbPath)) return state;
+
   let db;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
+    // Avoid loading large tool/planner step_payload blobs across long histories; fetch payloads
+    // by primary key only for invoke_subagent / swarm(add) rows.
     const rows = db.prepare(
-      'SELECT idx, status, metadata, step_payload FROM steps WHERE status = 3 ORDER BY idx ASC'
+      'SELECT idx, step_type, status, metadata, ' +
+      'CASE WHEN step_type IN (90, 101) THEN step_payload ELSE NULL END AS small_payload ' +
+      'FROM steps WHERE step_type IN (14, 15, 90, 101, 132) ORDER BY idx ASC'
     ).all();
+    const payloadStmt = db.prepare('SELECT step_payload FROM steps WHERE idx = ?');
+
+    let lastWorkStepIdx = -1;
+    let doneStepIdx = null;
+    let doneAtMs = null;
+    let turnStartIdx = -1;
+
+    const turnToolSteps = [];
+    const turnAlertSteps = [];
+
     for (const row of rows) {
+      const idx = Number(row.idx);
+      const stepType = Number(row.step_type);
+      const status = Number(row.status);
+
+      if (stepType === 14) {
+        turnStartIdx = idx;
+        turnToolSteps.length = 0;
+        turnAlertSteps.length = 0;
+        continue;
+      }
+      if (stepType === 101) {
+        const rawText = row.small_payload ? Buffer.from(row.small_payload).toString('utf8') : '';
+        if (rawText.includes(MONITOR_CRON_ESCALATION_TAG)) {
+          turnAlertSteps.push(idx);
+        }
+        if (!rawText.includes('Stop hook blocked termination:')) {
+          turnStartIdx = idx;
+          turnToolSteps.length = 0;
+          turnAlertSteps.length = 0;
+        }
+        continue;
+      }
+      if (stepType === 90) {
+        const rawText = row.small_payload ? Buffer.from(row.small_payload).toString('utf8') : '';
+        if (rawText.includes(MONITOR_CRON_ESCALATION_TAG)) {
+          turnAlertSteps.push(idx);
+        }
+        continue;
+      }
+      if (stepType === 15) {
+        if (idx > turnStartIdx) {
+          turnToolSteps.push({ idx, kind: 'planner' });
+        }
+        continue;
+      }
+      if (stepType !== 132 || status !== 3) continue;
+
       const meta = new WireMsg(row.metadata);
       const tc = meta.msg(4);
       const toolName = tc ? tc.str(2) : '';
-      if (toolName !== 'invoke_subagent') continue;
-      const payload = new WireMsg(row.step_payload);
-      const outText = payload.msg(140)?.msg(2)?.str(1) || '';
-      const match = SUBAGENT_CID_RE.exec(outText);
-      if (!match) continue;
-      const subId = match[1].toLowerCase();
-      let args = null;
+      if (!toolName) continue;
+
+      let args = {};
       try {
         args = JSON.parse(tc.str(3) || '{}');
       } catch {
         args = {};
       }
-      map.set(subId, {
-        conversationId: subId,
-        role: String(args?.Role || '').trim(),
-        typeName: String(args?.TypeName || '').trim(),
-        invokeStep: Number(row.idx),
-      });
+
+      if (idx > turnStartIdx) {
+        turnToolSteps.push({ idx, kind: 'tool', toolName, args });
+      }
+
+      if (toolName === 'invoke_subagent') {
+        const pRow = payloadStmt.get(idx);
+        const payload = new WireMsg(pRow?.step_payload);
+        const outText = payload.msg(140)?.msg(2)?.str(1) || '';
+        const match = SUBAGENT_CID_RE.exec(outText);
+        if (!match) continue;
+        const subId = match[1].toLowerCase();
+        state.invokedMap.set(subId, {
+          conversationId: subId,
+          role: String(args?.Role || '').trim(),
+          typeName: String(args?.TypeName || '').trim(),
+          invokeStep: idx,
+          isSwarmWorker: false,
+          isSwarmInfra: false,
+          isSwarmMonitor: false,
+        });
+      } else if (toolName === 'swarm') {
+        const action = String(args?.action || '').toLowerCase();
+        if (action === 'add') {
+          lastWorkStepIdx = idx;
+          const pRow = payloadStmt.get(idx);
+          const payload = new WireMsg(pRow?.step_payload);
+          const outText = payload.msg(140)?.msg(2)?.str(1) || '';
+          for (const entry of extractSwarmAddEntries(outText, args)) {
+            const wName = entry.name;
+            state.invokedMap.set(entry.conversationId, {
+              conversationId: entry.conversationId,
+              role: wName,
+              typeName: 'worker',
+              invokeStep: idx,
+              isSwarmWorker: true,
+              isSwarmInfra: SWARM_INFRA_NAME_RE.test(wName),
+              isSwarmMonitor: SWARM_MONITOR_NAME_RE.test(wName),
+            });
+          }
+        } else if (action === 'kill') {
+          const killedName = String(args?.name || '').trim().toLowerCase();
+          if (killedName) state.killedSwarmStepByName.set(killedName, idx);
+        }
+      } else if (toolName === 'post_message') {
+        const text = String(args?.text || '').trim();
+        if (SWARM_DONE_POST_RE.test(text)) {
+          doneStepIdx = idx;
+          doneAtMs = parseTimestampMs(meta.msg(8)) || parseTimestampMs(meta.msg(1));
+        } else if (text) {
+          lastWorkStepIdx = idx;
+        }
+      }
     }
+
+    const hasDone = doneStepIdx !== null && doneStepIdx > lastWorkStepIdx;
+    state.swarmDoneInfo = {
+      hasDone,
+      doneStepIdx: hasDone ? doneStepIdx : null,
+      doneAtMs: hasDone ? doneAtMs : null,
+      doneElapsedMs: hasDone && doneAtMs ? Math.max(0, Date.now() - doneAtMs) : 0,
+    };
+
+    // Determine whether the agent parked on swarm_wait in the current turn without later spawning new swarm work.
+    let lastWaitPos = -1;
+    for (let i = 0; i < turnToolSteps.length; i++) {
+      if (turnToolSteps[i].kind === 'tool' && turnToolSteps[i].toolName === 'swarm_wait') {
+        lastWaitPos = i;
+      }
+    }
+    if (lastWaitPos !== -1) {
+      let sawPlannerAfterWait = false;
+      let resumedWorkAfterWait = false;
+      for (let i = lastWaitPos + 1; i < turnToolSteps.length; i++) {
+        const item = turnToolSteps[i];
+        if (item.kind === 'planner') {
+          sawPlannerAfterWait = true;
+        } else if (sawPlannerAfterWait && item.kind === 'tool') {
+          const act = String(item.args?.action || '').toLowerCase();
+          if ((item.toolName === 'swarm' && act === 'add') || item.toolName === 'post_message') {
+            resumedWorkAfterWait = true;
+            break;
+          }
+        }
+      }
+      state.isParkedOnSwarmWait = !resumedWorkAfterWait;
+    }
+
+    state.hasMonitorEscalationInTurn = turnAlertSteps.length > 0;
   } catch {
     // Ignore DB errors.
   } finally {
     try { db?.close(); } catch { /* ignore */ }
   }
-  return map;
+  return state;
 }
 
-export function findRunningSubagents(convId, initialNumSteps = null) {
-  if (!UUID_RE.test(convId || '')) return [];
-  const invokedMap = extractParentSubagentInvocations(convId);
+function inspectSubagentSnapshot(convId, initialNumSteps = null, parentState = null) {
+  const empty = { runningSubagents: [], swarmMonitors: [] };
+  if (!UUID_RE.test(convId || '')) return empty;
+  const pState = parentState || inspectParentConversationState(convId);
+  const invokedMap = pState.invokedMap;
+  const killedSwarmStepByName = pState.killedSwarmStepByName;
   const summaryMap = new Map();
 
   if (existsSync(SUMMARIES_DB_PATH)) {
@@ -740,7 +1012,7 @@ export function findRunningSubagents(convId, initialNumSteps = null) {
     try {
       db = new DatabaseSync(SUMMARIES_DB_PATH, { readOnly: true });
       const rows = db.prepare(
-        'SELECT conversation_id, agent_name, title, status, not_fully_idle, killed, step_count ' +
+        'SELECT conversation_id, agent_name, title, status, not_fully_idle, killed, step_count, raw_summary ' +
         'FROM conversation_summaries WHERE parent_conversation_id = ?'
       ).all(convId);
       for (const r of rows) {
@@ -755,38 +1027,122 @@ export function findRunningSubagents(convId, initialNumSteps = null) {
   }
 
   const running = new Map();
+  const monitors = new Map();
   const minNewStep = initialNumSteps !== null && initialNumSteps !== undefined && Number.isFinite(Number(initialNumSteps))
     ? Number(initialNumSteps)
     : null;
 
   for (const [sid, r] of summaryMap.entries()) {
-    const isKilled = Boolean(r.killed);
+    const inv = invokedMap.get(sid);
+    const meta = parseSummaryMeta(r);
+    const isSwarmWorker = Boolean(inv?.isSwarmWorker || meta.isSwarmWorker);
+    const rosterName = meta.rosterName || inv?.role || '';
+    const isKilled = Boolean(r.killed) || (
+      isSwarmWorker && isSwarmMemberKilledAfter(rosterName, inv?.invokeStep ?? -1, killedSwarmStepByName)
+    );
     if (isKilled) continue;
+
+    const isSwarmInfra = isSwarmWorker && (Boolean(inv?.isSwarmInfra) || meta.isSwarmInfra || SWARM_INFRA_NAME_RE.test(rosterName));
+    const isSwarmMonitor = isSwarmWorker && (Boolean(inv?.isSwarmMonitor) || meta.isSwarmMonitor || SWARM_MONITOR_NAME_RE.test(rosterName));
     const isRunning = r.status === 'CASCADE_RUN_STATUS_RUNNING' || Boolean(r.not_fully_idle);
+
+    if (isSwarmMonitor) {
+      monitors.set(sid, {
+        conversationId: sid,
+        name: rosterName || 'monitor',
+        isRunning,
+      });
+    }
+    if (isSwarmInfra) continue;
+
     if (isRunning) {
-      const inv = invokedMap.get(sid);
       running.set(sid, {
         conversationId: sid,
-        role: inv?.role || String(r.title || '').trim(),
-        typeName: inv?.typeName || String(r.agent_name || '').trim(),
+        role: isSwarmWorker ? (rosterName || inv?.role || String(r.title || '').trim()) : (inv?.role || String(r.title || '').trim()),
+        typeName: isSwarmWorker ? 'worker' : (inv?.typeName || String(r.agent_name || '').trim()),
         invokeStep: inv?.invokeStep ?? null,
+        isSwarmWorker,
       });
     }
   }
 
-  // Also cover subagents invoked in the current turn before conversation_summaries.db flushes.
-  if (minNewStep !== null) {
-    for (const [sid, inv] of invokedMap.entries()) {
-      if (running.has(sid) || inv.invokeStep < minNewStep) continue;
-      const sum = summaryMap.get(sid);
-      if (sum && (Boolean(sum.killed) || (sum.status === 'CASCADE_RUN_STATUS_IDLE' && Number(sum.step_count) > 1))) {
-        continue;
-      }
-      running.set(sid, inv);
+  // Also cover subagents / Swarm workers invoked in the current turn before conversation_summaries.db flushes.
+  for (const [sid, inv] of invokedMap.entries()) {
+    const sum = summaryMap.get(sid);
+    const isKilled = Boolean(sum?.killed) || (
+      inv.isSwarmWorker && isSwarmMemberKilledAfter(inv.role, inv.invokeStep, killedSwarmStepByName)
+    );
+    if (isKilled) continue;
+
+    if (inv.isSwarmMonitor && !monitors.has(sid)) {
+      monitors.set(sid, {
+        conversationId: sid,
+        name: inv.role || 'monitor',
+        isRunning: true,
+      });
     }
+    if (inv.isSwarmInfra) continue;
+
+    if (minNewStep === null || running.has(sid) || inv.invokeStep < minNewStep) continue;
+    if (sum && sum.status === 'CASCADE_RUN_STATUS_IDLE' && Number(sum.step_count) > 1) {
+      continue;
+    }
+    running.set(sid, {
+      conversationId: sid,
+      role: inv.role,
+      typeName: inv.typeName,
+      invokeStep: inv.invokeStep,
+      isSwarmWorker: Boolean(inv.isSwarmWorker),
+    });
   }
 
-  return Array.from(running.values());
+  return {
+    runningSubagents: Array.from(running.values()),
+    swarmMonitors: Array.from(monitors.values()),
+  };
+}
+
+export function findRunningSubagents(convId, initialNumSteps = null) {
+  return inspectSubagentSnapshot(convId, initialNumSteps).runningSubagents;
+}
+
+function findRunningSwarmMonitorCrons(swarmMonitors, liveByConv, liveTaskSet) {
+  const activeCrons = [];
+  if (!Array.isArray(swarmMonitors) || swarmMonitors.length === 0) return activeCrons;
+
+  for (const mon of swarmMonitors) {
+    const seen = new Set();
+    const dbTasks = readConversationTasksFromDb(mon.conversationId, liveTaskSet, null);
+    for (const t of dbTasks) {
+      if (t.state === 'running' && t.kind === 'schedule' && !seen.has(t.taskId)) {
+        seen.add(t.taskId);
+        activeCrons.push({
+          monitorName: mon.name || 'monitor',
+          conversationId: mon.conversationId,
+          taskId: t.taskId,
+          stepIndex: t.stepIndex,
+          subkind: t.subkind,
+          description: t.description,
+        });
+      }
+    }
+    const snaps = liveByConv.get(mon.conversationId) || [];
+    for (const snap of snaps) {
+      const t = snapshotToTask(mon.conversationId, snap, null, null);
+      if (t.kind === 'schedule' && !seen.has(t.taskId)) {
+        seen.add(t.taskId);
+        activeCrons.push({
+          monitorName: mon.name || 'monitor',
+          conversationId: mon.conversationId,
+          taskId: t.taskId,
+          stepIndex: t.stepIndex,
+          subkind: t.subkind,
+          description: t.description,
+        });
+      }
+    }
+  }
+  return activeCrons;
 }
 
 const PURE_SLEEP_CMD_RE = /^\s*(?:sleep\s+\d+(?:\.\d+)?|python3?\s+-c\s+["']import\s+time\s*;\s*time\.sleep\([^)]+\)["'])\s*$/i;
@@ -881,24 +1237,32 @@ export async function evaluateLifecycleHook(eventType, payload = {}) {
     return {};
   }
 
+  const selfMeta = getConversationSummaryMeta(convId);
+  if (selfMeta?.isSwarmInfra) {
+    return eventType === 'PreToolUse' ? { decision: 'allow' } : {};
+  }
+
   // Fast check of live tasks from Language Server if credentials exist, plus local SQLite DB.
   const liveTaskSet = new Set();
-  const liveSnaps = [];
+  const liveByConv = new Map();
   if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) {
     try {
       const bgResp = await lsRequest('ListBackgroundTasks', {});
       const entries = Array.isArray(bgResp?.tasks) ? bgResp.tasks : [];
       for (const item of entries) {
-        if (String(item?.conversationId || '').toLowerCase() !== convId || !item?.task) continue;
+        const cid = String(item?.conversationId || '').toLowerCase();
+        if (!cid || !item?.task) continue;
         const snap = item.task;
-        const tid = snap.taskId || `${convId}/task-${snap.stepIndex ?? 0}`;
+        const tid = snap.taskId || `${cid}/task-${snap.stepIndex ?? 0}`;
         liveTaskSet.add(tid);
-        liveSnaps.push(snap);
+        if (!liveByConv.has(cid)) liveByConv.set(cid, []);
+        liveByConv.get(cid).push(snap);
       }
     } catch {
       // Fall back to SQLite steps table.
     }
   }
+  const liveSnaps = liveByConv.get(convId) || [];
 
   const tasksMap = new Map();
   for (const t of readConversationTasksFromDb(convId, liveTaskSet, null)) {
@@ -912,8 +1276,12 @@ export async function evaluateLifecycleHook(eventType, payload = {}) {
   }
 
   const allTasks = Array.from(tasksMap.values());
-  const activeSchedules = allTasks.filter((t) => t.state === 'running' && t.kind === 'schedule');
-  const hasActiveSchedule = activeSchedules.length > 0;
+  // Only non-daemon schedules count as active monitoring timers; standing IsDaemon crons must neither
+  // disable Stop Guard nor cause Anti-Poll to reject legitimate status checks.
+  const activeMonitorSchedules = allTasks.filter(
+    (t) => t.state === 'running' && t.kind === 'schedule' && !t.isDaemon
+  );
+  const hasActiveSchedule = activeMonitorSchedules.length > 0;
 
   // --- 1. PreToolUse Anti-Poll Guard ---
   if (eventType === 'PreToolUse') {
@@ -921,9 +1289,8 @@ export async function evaluateLifecycleHook(eventType, payload = {}) {
     const args = payload?.toolCall?.args || {};
 
     if (toolName === 'schedule') {
-      const activeTimers = activeSchedules.filter((s) => !s.isDaemon);
-      if (activeTimers.length > 0 && !args?.IsDaemon) {
-        const schedLabels = activeTimers.map((s) => `#${s.stepIndex}`).join(', ');
+      if (hasActiveSchedule && !args?.IsDaemon) {
+        const schedLabels = activeMonitorSchedules.map((s) => `#${s.stepIndex}`).join(', ');
         return {
           decision: 'deny',
           reason:
@@ -950,12 +1317,12 @@ export async function evaluateLifecycleHook(eventType, payload = {}) {
 
     if (isStatusPollToolCall(toolName, args)) {
       const maxSchedStep = hasActiveSchedule
-        ? Math.max(...activeSchedules.map((s) => Number(s.stepIndex || 0)))
+        ? Math.max(...activeMonitorSchedules.map((s) => Number(s.stepIndex || 0)))
         : null;
       const pollHist = inspectConversationPollHistory(convId, maxSchedStep);
 
       if (hasActiveSchedule && pollHist.hasPlannerTurnAfterSchedule) {
-        const schedLabels = activeSchedules.map((s) => `#${s.stepIndex}`).join(', ');
+        const schedLabels = activeMonitorSchedules.map((s) => `#${s.stepIndex}`).join(', ');
         return {
           decision: 'deny',
           reason:
@@ -982,9 +1349,9 @@ export async function evaluateLifecycleHook(eventType, payload = {}) {
     if (eventType === 'PostInvocation' && config.antiPoll) {
       const minNewStep = Number(payload?.initialNumSteps);
       const justScheduled = Number.isFinite(minNewStep) &&
-        activeSchedules.some((s) => Number(s.stepIndex) >= minNewStep);
+        activeMonitorSchedules.some((s) => Number(s.stepIndex) >= minNewStep);
       if (justScheduled) {
-        const schedLabels = activeSchedules.map((s) => `#${s.stepIndex}`).join(', ');
+        const schedLabels = activeMonitorSchedules.map((s) => `#${s.stepIndex}`).join(', ');
         return {
           injectSteps: [
             {
@@ -1011,43 +1378,111 @@ export async function evaluateLifecycleHook(eventType, payload = {}) {
   const runningCommands = checkCmd
     ? allTasks.filter((t) => t.state === 'running' && t.kind === 'command' && !t.isDaemon)
     : [];
-  const runningSubagents = checkSub
-    ? findRunningSubagents(convId, eventType === 'PostInvocation' ? payload?.initialNumSteps : null)
-    : [];
+  const parentState = checkSub ? inspectParentConversationState(convId) : null;
+  const subagentSnap = checkSub
+    ? inspectSubagentSnapshot(convId, eventType === 'PostInvocation' ? payload?.initialNumSteps : null, parentState)
+    : { runningSubagents: [], swarmMonitors: [] };
 
-  if (runningCommands.length === 0 && runningSubagents.length === 0) {
-    return {};
-  }
+  // When the agent parked on swarm_wait in the current turn, exempt Swarm workers (and Swarm monitor
+  // cron checks), while still monitoring any unrelated background commands/workflows or subagents.
+  const effectiveSubagents = parentState?.isParkedOnSwarmWait
+    ? subagentSnap.runningSubagents.filter((s) => !s.isSwarmWorker)
+    : subagentSnap.runningSubagents;
 
-  const parts = [];
-  for (const cmd of runningCommands) {
-    parts.push(`后台命令 #${cmd.stepIndex} (${cmd.summary})`);
-  }
-  for (const sub of runningSubagents) {
-    const label = sub.role || sub.typeName || sub.conversationId.slice(0, 8);
-    parts.push(`子智能体 [${label}] (${sub.conversationId.slice(0, 8)})`);
-  }
-  const targetDesc = parts.join('、');
+  if (runningCommands.length > 0 || effectiveSubagents.length > 0) {
+    const parts = [];
+    for (const cmd of runningCommands) {
+      const prefix = cmd.subkind === 'workflow' ? '后台工作流' : '后台命令';
+      parts.push(`${prefix} #${cmd.stepIndex} (${cmd.summary})`);
+    }
+    for (const sub of effectiveSubagents) {
+      const label = sub.role || sub.typeName || sub.conversationId.slice(0, 8);
+      const prefix = sub.isSwarmWorker ? 'Swarm 成员' : '子智能体';
+      parts.push(`${prefix} [${label}] (${sub.conversationId.slice(0, 8)})`);
+    }
+    const targetDesc = parts.join('、');
+    const allSwarmOnly = runningCommands.length === 0 &&
+      effectiveSubagents.length > 0 &&
+      effectiveSubagents.every((s) => s.isSwarmWorker);
+    const swarmWaitHint = allSwarmOnly ? '（或调用 swarm_wait 等待看板消息）' : '';
 
-  if (eventType === 'PostInvocation') {
+    if (eventType === 'PostInvocation') {
+      return {
+        injectSteps: [
+          {
+            ephemeralMessage:
+              `[Background Tasks Monitor] 检测到当前存在运行中的 ${targetDesc}，但尚未设置活跃的 schedule 定期监控计时器。` +
+              `请向用户简短汇报当前进度并调用 schedule 工具设置定期监控计时器（如设置 DurationSeconds 与 TimerCondition: "any"）${swarmWaitHint}；` +
+              '若需先查询状态，可在同一回合内并行调用状态检查工具与 schedule，但一旦 schedule 启动返回，下一回合必须仅输出文本并直接结束（严禁再次调用 schedule 或状态查询工具）。',
+          },
+        ],
+      };
+    }
+
     return {
-      injectSteps: [
-        {
-          ephemeralMessage:
-            `[Background Tasks Monitor] 检测到当前存在运行中的 ${targetDesc}，但尚未设置活跃的 schedule 定期监控计时器。` +
-            '请向用户简短汇报当前进度并调用 schedule 工具设置定期监控计时器（如设置 DurationSeconds 与 TimerCondition: "any"）；' +
-            '若需先查询状态，可在同一回合内并行调用状态检查工具与 schedule，但一旦 schedule 启动返回，下一回合必须仅输出文本并直接结束（严禁再次调用 schedule 或状态查询工具）。',
-        },
-      ],
+      decision: 'continue',
+      reason:
+        `[Background Tasks Monitor] 当前仍有正在运行的 ${targetDesc}，但尚未调用 schedule 工具设置定期监控计时器。` +
+        `请先向用户简短说明进度并调用 schedule 设置定期监控计时器${swarmWaitHint}，随后直接结束回合等待唤醒。`,
     };
   }
 
-  return {
-    decision: 'continue',
-    reason:
-      `[Background Tasks Monitor] 当前仍有正在运行的 ${targetDesc}，但尚未调用 schedule 工具设置定期监控计时器。` +
-      '请先向用户简短说明进度并调用 schedule 设置定期监控计时器，随后直接结束回合等待唤醒。',
-  };
+  // --- 4. All Business Work Idle -> Detect Dangling Swarm Monitor Cron ---
+  if (!checkSub || parentState?.isParkedOnSwarmWait || subagentSnap.swarmMonitors.length === 0) {
+    return {};
+  }
+
+  const runningMonitorCrons = findRunningSwarmMonitorCrons(
+    subagentSnap.swarmMonitors,
+    liveByConv,
+    liveTaskSet
+  );
+  if (runningMonitorCrons.length === 0) {
+    return {};
+  }
+
+  const cronDesc = runningMonitorCrons
+    .map((c) => `Swarm 监控节点 [${c.monitorName}] (${c.conversationId.slice(0, 8)}) 的守护 Cron #${c.stepIndex}`)
+    .join('、');
+  const firstMonName = runningMonitorCrons[0].monitorName || 'monitor';
+  const doneInfo = parentState.swarmDoneInfo;
+
+  if (!doneInfo.hasDone) {
+    const msg =
+      `[Background Tasks Monitor] 当前所有后台任务与 Swarm 业务成员均已空闲，但 ${cronDesc} 仍在运行，且尚未检测到看板 [done] 结单信号。` +
+      '若任务已彻底完成，请先向看板发布 `[done] <摘要>`（不带 @）通知监控节点停止 Cron，并设置一个约 210 秒的 schedule 计时器（TimerCondition: "any"）以确认其已真正停表；' +
+      '若任务尚未结束，请继续派发任务或调用 swarm_wait 等待。';
+    return eventType === 'PostInvocation'
+      ? { injectSteps: [{ ephemeralMessage: msg }] }
+      : { decision: 'continue', reason: msg };
+  }
+
+  if (doneInfo.doneElapsedMs < MONITOR_CRON_GRACE_MS) {
+    const msg =
+      `[Background Tasks Monitor] 已向看板发布 [done]，但 ${cronDesc} 仍在运行（监控节点通常需等待下一个约 3 分钟 tick 才会读取 [done] 并自动停止 Cron）。` +
+      '请设置一个约 210 秒的 schedule 计时器（TimerCondition: "any"）后结束当前回合，届时自动复核该 Cron 是否已彻底停止。';
+    return eventType === 'PostInvocation'
+      ? { injectSteps: [{ ephemeralMessage: msg }] }
+      : { decision: 'continue', reason: msg };
+  }
+
+  // Escalation: [done] was posted >= 195s ago and monitor's Cron is STILL running.
+  // Alert at most once per turn so the coordinator can inspect monitor and ask the user without looping.
+  if (
+    parentState.hasMonitorEscalationInTurn ||
+    (eventType === 'Stop' && (Boolean(payload?.continuationActive) || Number(payload?.executionNum || 1) > 1))
+  ) {
+    return {};
+  }
+
+  const elapsedMins = Math.max(3, Math.round(doneInfo.doneElapsedMs / 60000));
+  const escalationMsg =
+    `[Background Tasks Monitor] ${MONITOR_CRON_ESCALATION_TAG} 距离发布 [done] 已过去约 ${elapsedMins} 分钟，但 ${cronDesc} 仍未停止！` +
+    '监控节点可能因配额耗尽、异常中断或漏读 [done] 而未能执行停表。' +
+    `请检查该监控节点会话状态，向用户说明异常情况并确认是否需要切换其模型或执行 swarm(action="kill", name="${firstMonName}") 终止该节点。`;
+  return eventType === 'PostInvocation'
+    ? { injectSteps: [{ ephemeralMessage: escalationMsg }] }
+    : { decision: 'continue', reason: escalationMsg };
 }
 
 export async function runLifecycleHook(eventType) {

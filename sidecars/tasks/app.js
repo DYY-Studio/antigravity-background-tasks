@@ -72,6 +72,9 @@
     if (task.kind === 'schedule') {
       return task.subkind === 'cron' ? 'CRON' : 'TIMER';
     }
+    if (task.subkind === 'workflow') {
+      return 'WORKFLOW';
+    }
     if (task.isDaemon || task.kind === 'daemon') {
       return 'DAEMON';
     }
