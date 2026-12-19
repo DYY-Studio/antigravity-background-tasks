@@ -27,6 +27,8 @@ const STALE_GRACE_MS = 10 * 1000;
 const TIMER_EXPIRY_GRACE_MS = 30 * 1000;
 const LIVE_SNAPSHOT_INTERVAL_MS = 30 * 1000;
 const MAX_TRANSCRIPT_SCAN_BYTES = 4 * 1024 * 1024;
+const SYSTEM_MSG_SENDER_RE = /(?:^|\n)<SYSTEM_MESSAGE>\s*\[Message\]\s+timestamp=\S+\s+sender=(\S+)/;
+let lastSnapshotFetchedAtMs = 0;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SUBAGENT_CID_RE = /"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"/;
@@ -324,9 +326,14 @@ function classifyTaskKind(toolName, isDaemon, description, args) {
   return { kind: 'command', subkind: 'command' };
 }
 
-function writeLiveSnapshot(liveTaskSet) {
+function writeLiveSnapshot(liveTaskSet, fetchedAtMs = Date.now()) {
+  const ts = Number(fetchedAtMs);
+  if (!Number.isFinite(ts) || ts <= 0) return;
+  const existing = readLiveSnapshot();
+  if (ts < Math.max(lastSnapshotFetchedAtMs, existing?.fetchedAtMs || 0)) return;
+  lastSnapshotFetchedAtMs = ts;
   const payload = {
-    fetchedAtMs: Date.now(),
+    fetchedAtMs: ts,
     liveTaskIds: Array.from(liveTaskSet),
   };
   const tmpPath = `${LIVE_TASKS_PATH}.${process.pid}.tmp`;
@@ -357,7 +364,10 @@ function readLiveSnapshot() {
 }
 
 function collectLiveTasksFromResponse(bgResp) {
-  const liveRpcOk = bgResp !== null && typeof bgResp === 'object';
+  const liveRpcOk = bgResp !== null &&
+    typeof bgResp === 'object' &&
+    !Array.isArray(bgResp) &&
+    (bgResp.tasks === undefined || Array.isArray(bgResp.tasks));
   const liveEntries = liveRpcOk && Array.isArray(bgResp.tasks) ? bgResp.tasks : [];
   const liveTaskSet = new Set();
   const liveByConv = new Map();
@@ -402,17 +412,9 @@ function findFiredTaskIdsInTranscript(convId, candidateTaskIds, transcriptPath) 
       const obj = JSON.parse(line);
       if (obj?.type !== 'SYSTEM_MESSAGE' || obj?.source !== 'SYSTEM') continue;
       const content = String(obj?.content || '');
-      for (const id of targets) {
-        const marker = `sender=${id}`;
-        let pos = content.indexOf(marker);
-        while (pos !== -1) {
-          const nextCh = content[pos + marker.length];
-          if (!nextCh || !/[0-9]/.test(nextCh)) {
-            fired.add(id);
-            break;
-          }
-          pos = content.indexOf(marker, pos + marker.length);
-        }
+      const match = SYSTEM_MSG_SENDER_RE.exec(content);
+      if (match && candidateTaskIds.has(match[1])) {
+        fired.add(match[1]);
       }
     } catch {
       // Ignore partial or malformed lines.
@@ -500,15 +502,23 @@ function extractStepTask(row, convId, liveTaskSet, subagentMeta = null, liveStat
     !snap.liveTaskSet.has(canonicalTaskId)
   );
   const durationSec = Number(args?.DurationSeconds);
+  const expiryMs = Number.isFinite(durationSec) && durationSec > 0 && startedAtMs
+    ? startedAtMs + durationSec * 1000 + TIMER_EXPIRY_GRACE_MS
+    : null;
+  const seenLiveAfterExpiry = Boolean(
+    snap &&
+    expiryMs !== null &&
+    snap.fetchedAtMs >= expiryMs &&
+    (snap.liveTaskSet.has(taskId) || snap.liveTaskSet.has(canonicalTaskId))
+  );
   const isExpiredTimer = Boolean(
     kindInfo.kind === 'schedule' &&
     kindInfo.subkind === 'timer' &&
     !isDaemon &&
     !args?.IsDaemon &&
-    Number.isFinite(durationSec) &&
-    durationSec > 0 &&
-    startedAtMs &&
-    nowMs > startedAtMs + durationSec * 1000 + TIMER_EXPIRY_GRACE_MS
+    expiryMs !== null &&
+    nowMs > expiryMs &&
+    !seenLiveAfterExpiry
   );
   const isObservedDead = absentFromLiveRpc || absentFromSnapshot || isExpiredTimer;
   const state = classifyTaskState(stepStatus, isLiveRunning, exitCode, hasErrorDetails, isObservedDead);
@@ -640,10 +650,11 @@ function extractWorkspaceName(workspaces) {
 // --- Public API handlers ----------------------------------------------------
 
 export async function fetchTasksReport(conversationId, targetId = '') {
-  const hostId = UUID_RE.test(conversationId || '') ? conversationId : '';
-  const activeId = UUID_RE.test(targetId || '') ? targetId : hostId;
+  const hostId = UUID_RE.test(conversationId || '') ? conversationId.toLowerCase() : '';
+  const activeId = UUID_RE.test(targetId || '') ? targetId.toLowerCase() : hostId;
   const warnings = [];
 
+  const rpcStartedAtMs = Date.now();
   const [bgResp, trajResp] = await Promise.all([
     lsRequest('ListBackgroundTasks', {}).catch((err) => {
       warnings.push(`Live background task RPC unavailable: ${err.message}`);
@@ -655,7 +666,7 @@ export async function fetchTasksReport(conversationId, targetId = '') {
   const summaries = trajResp?.trajectorySummaries || trajResp?.response?.trajectorySummaries || {};
   const { liveRpcOk, liveTaskSet, liveByConv } = collectLiveTasksFromResponse(bgResp);
   if (liveRpcOk) {
-    writeLiveSnapshot(liveTaskSet);
+    writeLiveSnapshot(liveTaskSet, rpcStartedAtMs);
   }
   const liveState = { liveRpcOk, snapshot: liveRpcOk ? null : readLiveSnapshot() };
 
@@ -738,7 +749,8 @@ export async function fetchTasksReport(conversationId, targetId = '') {
     }
   }
 
-  // Also check any currently running conversation trajectories in case ListBackgroundTasks omitted a waiting step.
+  // Fallback scan of running conversation trajectories when ListBackgroundTasks is unavailable
+  // or a waiting step is still within the STALE_GRACE_MS startup window.
   for (const [cid, info] of Object.entries(summaries)) {
     if (currentScopeSet.has(cid)) continue;
     if (info?.status !== 'CASCADE_RUN_STATUS_RUNNING') continue;
@@ -1798,9 +1810,10 @@ if (isMain && process.argv.includes('--hook')) {
   const refreshLiveSnapshot = async () => {
     if (!process.env.ANTIGRAVITY_LS_ADDRESS || !process.env.ANTIGRAVITY_CSRF_TOKEN) return;
     try {
+      const rpcStartedAtMs = Date.now();
       const bgResp = await lsRequest('ListBackgroundTasks', {});
       const { liveRpcOk, liveTaskSet } = collectLiveTasksFromResponse(bgResp);
-      if (liveRpcOk) writeLiveSnapshot(liveTaskSet);
+      if (liveRpcOk) writeLiveSnapshot(liveTaskSet, rpcStartedAtMs);
     } catch {
       // Keep the last valid snapshot when LS RPC is temporarily unavailable.
     }
