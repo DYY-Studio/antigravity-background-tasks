@@ -332,6 +332,7 @@
   .state-dot.completed { background: var(--c-ok); }
   .state-dot.failed { background: var(--c-err); }
   .state-dot.canceled { background: var(--c-warn); }
+  .state-dot.stale { background: var(--c-warn); }
 
   .card-title {
     font-weight: 600;
@@ -380,6 +381,11 @@
   .badge.state-canceled {
     color: var(--c-warn);
     border-color: color-mix(in srgb, var(--c-warn) 45%, transparent);
+  }
+  .badge.state-stale {
+    color: var(--c-warn);
+    border-color: color-mix(in srgb, var(--c-warn) 45%, transparent);
+    border-style: dashed;
   }
 
   .card-meta {

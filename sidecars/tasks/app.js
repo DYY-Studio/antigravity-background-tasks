@@ -85,6 +85,7 @@
     if (task.state === 'running') return 'RUNNING';
     if (task.state === 'completed') return 'DONE';
     if (task.state === 'canceled') return 'CANCELED';
+    if (task.state === 'stale') return 'STALE';
     if (task.state === 'failed') {
       return task.exitCode !== null && task.exitCode !== undefined
         ? `EXIT ${task.exitCode}`
@@ -265,6 +266,7 @@
     if (activeFilter === 'schedule' && task.kind !== 'schedule') return false;
     if (activeFilter === 'completed' && task.state !== 'completed') return false;
     if (activeFilter === 'failed' && task.state !== 'failed' && task.state !== 'canceled') return false;
+    if (activeFilter === 'stale' && task.state !== 'stale') return false;
 
     if (
       hideCompletedTimers &&
@@ -532,6 +534,7 @@
       schedule: 0,
       completed: 0,
       failed: 0,
+      stale: 0,
       globalRunning: 0,
     };
     const totalRunning = (counts.running || 0) + (counts.globalRunning || 0);
@@ -663,6 +666,7 @@
       { id: 'schedule', label: 'Schedule', count: counts.schedule },
       { id: 'completed', label: 'Done', count: counts.completed },
       { id: 'failed', label: 'Failed', count: counts.failed },
+      { id: 'stale', label: 'Stale', count: counts.stale },
     ];
 
     const pillButtons = filterDefs

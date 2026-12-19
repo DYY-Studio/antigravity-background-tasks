@@ -6,7 +6,7 @@
 // steps.metadata, steps.step_payload) and task log files under
 // ~/.gemini/antigravity/brain/<id>/.system_generated/tasks/.
 
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { homedir } from 'node:os';
@@ -22,6 +22,11 @@ const BRAIN_DIR = resolve(APP_DIR, 'brain');
 const SUMMARIES_DB_PATH = resolve(APP_DIR, 'conversation_summaries.db');
 const DATA_DIR = resolve(APP_DIR, 'background-tasks');
 const CONFIG_PATH = resolve(DATA_DIR, 'config.json');
+const LIVE_TASKS_PATH = resolve(DATA_DIR, 'live_tasks.json');
+const STALE_GRACE_MS = 10 * 1000;
+const TIMER_EXPIRY_GRACE_MS = 30 * 1000;
+const LIVE_SNAPSHOT_INTERVAL_MS = 30 * 1000;
+const MAX_TRANSCRIPT_SCAN_BYTES = 4 * 1024 * 1024;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SUBAGENT_CID_RE = /"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"/;
@@ -319,8 +324,105 @@ function classifyTaskKind(toolName, isDaemon, description, args) {
   return { kind: 'command', subkind: 'command' };
 }
 
-function classifyTaskState(stepStatus, isLiveRunning, exitCode, hasErrorDetails) {
-  if (isLiveRunning || stepStatus === 2 || stepStatus === 8 || stepStatus === 9) {
+function writeLiveSnapshot(liveTaskSet) {
+  const payload = {
+    fetchedAtMs: Date.now(),
+    liveTaskIds: Array.from(liveTaskSet),
+  };
+  const tmpPath = `${LIVE_TASKS_PATH}.${process.pid}.tmp`;
+  try {
+    mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+    writeFileSync(tmpPath, `${JSON.stringify(payload)}\n`, { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmpPath, LIVE_TASKS_PATH);
+  } catch {
+    try { unlinkSync(tmpPath); } catch { /* ignore */ }
+  }
+}
+
+function readLiveSnapshot() {
+  if (!existsSync(LIVE_TASKS_PATH)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(LIVE_TASKS_PATH, 'utf8'));
+    const fetchedAtMs = Number(raw?.fetchedAtMs);
+    if (!Number.isFinite(fetchedAtMs) || fetchedAtMs <= 0 || !Array.isArray(raw?.liveTaskIds)) {
+      return null;
+    }
+    return {
+      fetchedAtMs,
+      liveTaskSet: new Set(raw.liveTaskIds.filter((id) => typeof id === 'string' && id.length > 0)),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function collectLiveTasksFromResponse(bgResp) {
+  const liveRpcOk = bgResp !== null && typeof bgResp === 'object';
+  const liveEntries = liveRpcOk && Array.isArray(bgResp.tasks) ? bgResp.tasks : [];
+  const liveTaskSet = new Set();
+  const liveByConv = new Map();
+  for (const item of liveEntries) {
+    const cid = String(item?.conversationId || '').toLowerCase();
+    const snap = item?.task;
+    if (!cid || !snap) continue;
+    const tid = snap.taskId || `${cid}/task-${snap.stepIndex ?? 0}`;
+    liveTaskSet.add(tid);
+    if (!liveByConv.has(cid)) liveByConv.set(cid, []);
+    liveByConv.get(cid).push(snap);
+  }
+  return { liveRpcOk, liveTaskSet, liveByConv };
+}
+
+function resolveSandboxedTranscriptPath(convId, transcriptPath) {
+  if (!UUID_RE.test(convId || '')) return null;
+  const convBrainDir = resolve(BRAIN_DIR, convId);
+  const canonical = resolve(convBrainDir, '.system_generated', 'logs', 'transcript.jsonl');
+  if (typeof transcriptPath === 'string' && transcriptPath.trim()) {
+    const candidate = resolve(transcriptPath.trim());
+    if (isSubpath(convBrainDir, candidate) && candidate.toLowerCase().endsWith('.jsonl')) {
+      return candidate;
+    }
+  }
+  return isSubpath(convBrainDir, canonical) ? canonical : null;
+}
+
+function findFiredTaskIdsInTranscript(convId, candidateTaskIds, transcriptPath) {
+  const fired = new Set();
+  if (!candidateTaskIds || candidateTaskIds.size === 0) return fired;
+  const filePath = resolveSandboxedTranscriptPath(convId, transcriptPath);
+  if (!filePath || !existsSync(filePath)) return fired;
+
+  const tail = readTailFromFile(filePath, MAX_TRANSCRIPT_SCAN_BYTES);
+  if (!tail.exists || !tail.content) return fired;
+  const targets = Array.from(candidateTaskIds);
+  for (const line of tail.content.split('\n')) {
+    if (!line.includes('SYSTEM_MESSAGE') || !line.includes('sender=')) continue;
+    if (!targets.some((id) => line.includes(id))) continue;
+    try {
+      const obj = JSON.parse(line);
+      if (obj?.type !== 'SYSTEM_MESSAGE' || obj?.source !== 'SYSTEM') continue;
+      const content = String(obj?.content || '');
+      for (const id of targets) {
+        const marker = `sender=${id}`;
+        let pos = content.indexOf(marker);
+        while (pos !== -1) {
+          const nextCh = content[pos + marker.length];
+          if (!nextCh || !/[0-9]/.test(nextCh)) {
+            fired.add(id);
+            break;
+          }
+          pos = content.indexOf(marker, pos + marker.length);
+        }
+      }
+    } catch {
+      // Ignore partial or malformed lines.
+    }
+  }
+  return fired;
+}
+
+function classifyTaskState(stepStatus, isLiveRunning, exitCode, hasErrorDetails, isObservedDead = false) {
+  if (isLiveRunning) {
     return 'running';
   }
   if (stepStatus === 6 || stepStatus === 10 || stepStatus === 11) {
@@ -335,10 +437,13 @@ function classifyTaskState(stepStatus, isLiveRunning, exitCode, hasErrorDetails)
   if (stepStatus === 3) {
     return 'completed';
   }
+  if (stepStatus === 2 || stepStatus === 8 || stepStatus === 9) {
+    return isObservedDead ? 'stale' : 'running';
+  }
   return 'pending';
 }
 
-function extractStepTask(row, convId, liveTaskSet, subagentMeta = null) {
+function extractStepTask(row, convId, liveTaskSet, subagentMeta = null, liveState = null) {
   const idx = Number(row.idx);
   const stepStatus = Number(row.status);
   const td = new WireMsg(row.task_details);
@@ -378,15 +483,42 @@ function extractStepTask(row, convId, liveTaskSet, subagentMeta = null) {
   const exitCode = exitMatch ? Number(exitMatch[1]) : null;
   const hasErrorDetails = Boolean(row.error_details && row.error_details.length > 0);
 
-  const isLiveRunning = liveTaskSet.has(taskId) || liveTaskSet.has(`${convId}/task-${idx}`);
+  const canonicalTaskId = `${convId}/task-${idx}`;
+  const isLiveRunning = liveTaskSet.has(taskId) || liveTaskSet.has(canonicalTaskId);
   const kindInfo = classifyTaskKind(toolName, isDaemon, description, args);
-  const state = classifyTaskState(stepStatus, isLiveRunning, exitCode, hasErrorDetails);
+  const startedAtMs = metaStartMs || tdStartMs || createdAtMs || null;
+  const nowMs = Date.now();
+  const notRecentlyStarted = !startedAtMs || (nowMs - startedAtMs >= STALE_GRACE_MS);
+  const absentFromLiveRpc = Boolean(liveState?.liveRpcOk && !isLiveRunning && notRecentlyStarted);
+  const snap = liveState?.snapshot;
+  const absentFromSnapshot = Boolean(
+    !liveState?.liveRpcOk &&
+    snap &&
+    startedAtMs &&
+    startedAtMs < snap.fetchedAtMs - STALE_GRACE_MS &&
+    !snap.liveTaskSet.has(taskId) &&
+    !snap.liveTaskSet.has(canonicalTaskId)
+  );
+  const durationSec = Number(args?.DurationSeconds);
+  const isExpiredTimer = Boolean(
+    kindInfo.kind === 'schedule' &&
+    kindInfo.subkind === 'timer' &&
+    !isDaemon &&
+    !args?.IsDaemon &&
+    Number.isFinite(durationSec) &&
+    durationSec > 0 &&
+    startedAtMs &&
+    nowMs > startedAtMs + durationSec * 1000 + TIMER_EXPIRY_GRACE_MS
+  );
+  const isObservedDead = absentFromLiveRpc || absentFromSnapshot || isExpiredTimer;
+  const state = classifyTaskState(stepStatus, isLiveRunning, exitCode, hasErrorDetails, isObservedDead);
 
   const logPath = resolveSandboxedTaskLogPath(convId, idx, logUri);
   const logTail = readTailFromFile(logPath, SNIPPET_TAIL_BYTES);
 
-  const startedAtMs = metaStartMs || tdStartMs || createdAtMs || null;
-  const endedAtMs = state === 'running' ? null : (completedAtMs || logTail.mtimeMs || null);
+  const endedAtMs = state === 'running' || state === 'stale'
+    ? null
+    : (completedAtMs || logTail.mtimeMs || null);
   const durationMs = startedAtMs && endedAtMs && endedAtMs >= startedAtMs
     ? endedAtMs - startedAtMs
     : null;
@@ -428,7 +560,7 @@ function extractStepTask(row, convId, liveTaskSet, subagentMeta = null) {
   };
 }
 
-function readConversationTasksFromDb(convId, liveTaskSet, subagentMeta = null) {
+function readConversationTasksFromDb(convId, liveTaskSet, subagentMeta = null, liveState = null) {
   const dbPath = resolveConversationDbPath(convId);
   if (!dbPath || !existsSync(dbPath)) return [];
   let db;
@@ -439,7 +571,7 @@ function readConversationTasksFromDb(convId, liveTaskSet, subagentMeta = null) {
       'FROM steps WHERE task_details IS NOT NULL AND length(task_details) > 0 ORDER BY idx DESC'
     );
     const rows = stmt.all();
-    return rows.map((row) => extractStepTask(row, convId, liveTaskSet, subagentMeta));
+    return rows.map((row) => extractStepTask(row, convId, liveTaskSet, subagentMeta, liveState));
   } catch {
     return [];
   } finally {
@@ -521,19 +653,11 @@ export async function fetchTasksReport(conversationId, targetId = '') {
   ]);
 
   const summaries = trajResp?.trajectorySummaries || trajResp?.response?.trajectorySummaries || {};
-  const liveEntries = Array.isArray(bgResp?.tasks) ? bgResp.tasks : [];
-
-  const liveTaskSet = new Set();
-  const liveByConv = new Map();
-  for (const item of liveEntries) {
-    const cid = item?.conversationId || '';
-    const snap = item?.task;
-    if (!cid || !snap) continue;
-    const tid = snap.taskId || `${cid}/task-${snap.stepIndex ?? 0}`;
-    liveTaskSet.add(tid);
-    if (!liveByConv.has(cid)) liveByConv.set(cid, []);
-    liveByConv.get(cid).push(snap);
+  const { liveRpcOk, liveTaskSet, liveByConv } = collectLiveTasksFromResponse(bgResp);
+  if (liveRpcOk) {
+    writeLiveSnapshot(liveTaskSet);
   }
+  const liveState = { liveRpcOk, snapshot: liveRpcOk ? null : readLiveSnapshot() };
 
   // Discover child subagents belonging to activeId so their background tasks appear in the current session view.
   const childSubagents = new Map();
@@ -551,12 +675,12 @@ export async function fetchTasksReport(conversationId, targetId = '') {
 
   const currentTasksMap = new Map();
   if (activeId) {
-    const mainTasks = readConversationTasksFromDb(activeId, liveTaskSet, null);
+    const mainTasks = readConversationTasksFromDb(activeId, liveTaskSet, null, liveState);
     for (const t of mainTasks) {
       currentTasksMap.set(t.taskId, t);
     }
     for (const [subId, subMeta] of childSubagents.entries()) {
-      const subTasks = readConversationTasksFromDb(subId, liveTaskSet, subMeta);
+      const subTasks = readConversationTasksFromDb(subId, liveTaskSet, subMeta, liveState);
       for (const t of subTasks) {
         currentTasksMap.set(t.taskId, t);
       }
@@ -593,7 +717,7 @@ export async function fetchTasksReport(conversationId, targetId = '') {
       title: info?.summary || `Conversation ${cid.slice(0, 8)}`,
       workspaceName: extractWorkspaceName(info?.workspaces),
     };
-    const dbTasks = readConversationTasksFromDb(cid, liveTaskSet, null);
+    const dbTasks = readConversationTasksFromDb(cid, liveTaskSet, null, liveState);
     const dbByTaskId = new Map(dbTasks.map((t) => [t.taskId, t]));
 
     for (const snap of snaps) {
@@ -622,7 +746,7 @@ export async function fetchTasksReport(conversationId, targetId = '') {
       title: info?.summary || `Conversation ${cid.slice(0, 8)}`,
       workspaceName: extractWorkspaceName(info?.workspaces),
     };
-    const dbTasks = readConversationTasksFromDb(cid, liveTaskSet, null);
+    const dbTasks = readConversationTasksFromDb(cid, liveTaskSet, null, liveState);
     for (const t of dbTasks) {
       if (t.state === 'running' && !seenGlobalIds.has(t.taskId)) {
         seenGlobalIds.add(t.taskId);
@@ -645,6 +769,7 @@ export async function fetchTasksReport(conversationId, targetId = '') {
     schedule: currentTasks.filter((t) => t.kind === 'schedule').length,
     completed: currentTasks.filter((t) => t.state === 'completed').length,
     failed: currentTasks.filter((t) => t.state === 'failed' || t.state === 'canceled').length,
+    stale: currentTasks.filter((t) => t.state === 'stale').length,
     globalRunning: globalRunningTasks.length,
   };
 
@@ -1106,13 +1231,13 @@ export function findRunningSubagents(convId, initialNumSteps = null) {
   return inspectSubagentSnapshot(convId, initialNumSteps).runningSubagents;
 }
 
-function findRunningSwarmMonitorCrons(swarmMonitors, liveByConv, liveTaskSet) {
+function findRunningSwarmMonitorCrons(swarmMonitors, liveByConv, liveTaskSet, liveState = null) {
   const activeCrons = [];
   if (!Array.isArray(swarmMonitors) || swarmMonitors.length === 0) return activeCrons;
 
   for (const mon of swarmMonitors) {
     const seen = new Set();
-    const dbTasks = readConversationTasksFromDb(mon.conversationId, liveTaskSet, null);
+    const dbTasks = readConversationTasksFromDb(mon.conversationId, liveTaskSet, null, liveState);
     for (const t of dbTasks) {
       if (t.state === 'running' && t.kind === 'schedule' && !seen.has(t.taskId)) {
         seen.add(t.taskId);
@@ -1243,29 +1368,22 @@ export async function evaluateLifecycleHook(eventType, payload = {}) {
   }
 
   // Fast check of live tasks from Language Server if credentials exist, plus local SQLite DB.
-  const liveTaskSet = new Set();
-  const liveByConv = new Map();
+  // Hooks typically do not receive ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN, so fall back
+  // to the sidecar's monotonic live_tasks.json snapshot when RPC is unavailable.
+  let bgResp = null;
   if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) {
     try {
-      const bgResp = await lsRequest('ListBackgroundTasks', {});
-      const entries = Array.isArray(bgResp?.tasks) ? bgResp.tasks : [];
-      for (const item of entries) {
-        const cid = String(item?.conversationId || '').toLowerCase();
-        if (!cid || !item?.task) continue;
-        const snap = item.task;
-        const tid = snap.taskId || `${cid}/task-${snap.stepIndex ?? 0}`;
-        liveTaskSet.add(tid);
-        if (!liveByConv.has(cid)) liveByConv.set(cid, []);
-        liveByConv.get(cid).push(snap);
-      }
+      bgResp = await lsRequest('ListBackgroundTasks', {});
     } catch {
-      // Fall back to SQLite steps table.
+      bgResp = null;
     }
   }
+  const { liveRpcOk, liveTaskSet, liveByConv } = collectLiveTasksFromResponse(bgResp);
+  const liveState = { liveRpcOk, snapshot: liveRpcOk ? null : readLiveSnapshot() };
   const liveSnaps = liveByConv.get(convId) || [];
 
   const tasksMap = new Map();
-  for (const t of readConversationTasksFromDb(convId, liveTaskSet, null)) {
+  for (const t of readConversationTasksFromDb(convId, liveTaskSet, null, liveState)) {
     tasksMap.set(t.taskId, t);
   }
   for (const snap of liveSnaps) {
@@ -1278,9 +1396,28 @@ export async function evaluateLifecycleHook(eventType, payload = {}) {
   const allTasks = Array.from(tasksMap.values());
   // Only non-daemon schedules count as active monitoring timers; standing IsDaemon crons must neither
   // disable Stop Guard nor cause Anti-Poll to reject legitimate status checks.
-  const activeMonitorSchedules = allTasks.filter(
+  let activeMonitorSchedules = allTasks.filter(
     (t) => t.state === 'running' && t.kind === 'schedule' && !t.isDaemon
   );
+  if (!liveRpcOk && activeMonitorSchedules.length > 0) {
+    const candidateTimers = activeMonitorSchedules.filter((t) => t.subkind === 'timer');
+    if (candidateTimers.length > 0) {
+      const candidateIds = new Set();
+      for (const t of candidateTimers) {
+        candidateIds.add(t.taskId);
+        candidateIds.add(`${convId}/task-${t.stepIndex}`);
+      }
+      const firedIds = findFiredTaskIdsInTranscript(convId, candidateIds, payload?.transcriptPath);
+      if (firedIds.size > 0) {
+        for (const t of candidateTimers) {
+          if (firedIds.has(t.taskId) || firedIds.has(`${convId}/task-${t.stepIndex}`)) {
+            t.state = 'stale';
+          }
+        }
+        activeMonitorSchedules = activeMonitorSchedules.filter((t) => t.state === 'running');
+      }
+    }
+  }
   const hasActiveSchedule = activeMonitorSchedules.length > 0;
 
   // --- 1. PreToolUse Anti-Poll Guard ---
@@ -1435,7 +1572,8 @@ export async function evaluateLifecycleHook(eventType, payload = {}) {
   const runningMonitorCrons = findRunningSwarmMonitorCrons(
     subagentSnap.swarmMonitors,
     liveByConv,
-    liveTaskSet
+    liveTaskSet,
+    liveState
   );
   if (runningMonitorCrons.length === 0) {
     return {};
@@ -1656,6 +1794,19 @@ if (isMain && process.argv.includes('--hook')) {
       });
     }
   }, 'POST');
+
+  const refreshLiveSnapshot = async () => {
+    if (!process.env.ANTIGRAVITY_LS_ADDRESS || !process.env.ANTIGRAVITY_CSRF_TOKEN) return;
+    try {
+      const bgResp = await lsRequest('ListBackgroundTasks', {});
+      const { liveRpcOk, liveTaskSet } = collectLiveTasksFromResponse(bgResp);
+      if (liveRpcOk) writeLiveSnapshot(liveTaskSet);
+    } catch {
+      // Keep the last valid snapshot when LS RPC is temporarily unavailable.
+    }
+  };
+  void refreshLiveSnapshot();
+  setInterval(refreshLiveSnapshot, LIVE_SNAPSHOT_INTERVAL_MS).unref();
 
   app.run();
 }
