@@ -1506,8 +1506,8 @@ export async function evaluateLifecycleHook(eventType, payload = {}) {
             {
               ephemeralMessage:
                 `[Background Tasks Monitor] 监控计时器 (${schedLabels}) 已启动。` +
-                '若当前无其他独立的实质开发任务，请仅用纯文本简短回复用户后直接结束本回合（不要调用任何工具），' +
-                '严禁在计时器启动后再次调用 schedule（否则将触发 TimerCondition 互斥冲突报错）或调用 manage_subagents / manage_task 查看状态（否则将阻断休眠进入空转轮询）。',
+                '若已读取状态并发现后台任务卡死或异常，可直接执行终止命令（如 manage_task kill / manage_subagents kill）并处理，无需等待计时器结束；' +
+                '若任务正常推进且无其他实质工作，请简短回复用户后结束本回合等待唤醒，严禁再次调用 schedule（会触发 TimerCondition 互斥冲突）或重复调用 manage_subagents(list) / manage_task(list/status) 空转轮询。',
             },
           ],
         };
@@ -1562,7 +1562,7 @@ export async function evaluateLifecycleHook(eventType, payload = {}) {
             ephemeralMessage:
               `[Background Tasks Monitor] 检测到当前存在运行中的 ${targetDesc}，但尚未设置活跃的 schedule 定期监控计时器。` +
               `请向用户简短汇报当前进度并调用 schedule 工具设置定期监控计时器（如设置 DurationSeconds 与 TimerCondition: "any"）${swarmWaitHint}；` +
-              '若需先查询状态，可在同一回合内并行调用状态检查工具与 schedule，但一旦 schedule 启动返回，下一回合必须仅输出文本并直接结束（严禁再次调用 schedule 或状态查询工具）。',
+              '若需先查询状态，可在同一回合内并行调用状态检查工具与 schedule；若发现后台任务已卡死或异常，可直接执行终止命令而无需等待计时器结束，否则在计时器启动后严禁再次调用 schedule 或状态查询工具空转轮询。',
           },
         ],
       };
